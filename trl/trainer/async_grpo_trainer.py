@@ -127,6 +127,7 @@ if is_peft_available():
     from peft import LoraConfig, PeftConfig, PeftModel, PromptLearningConfig, get_peft_model
     from peft.tuners.lora import LoraLayer, ParamWrapper
     from peft.tuners.tuners_utils import BaseTunerLayer
+    from peft.utils import TrainableTokensWrapper
 
 if is_trackio_available():
     import trackio
@@ -398,7 +399,9 @@ TREE_ATTENTION = "tree_fa3"
 
 @cache
 def _flash_attn(fa4: bool = False):
-    from kernels import get_kernel
+    import importlib
+
+    get_kernel = importlib.import_module("kernels").get_kernel
 
     if torch.version.hip:
         return get_kernel("kernels-community/aiter-flash-attn", version=2)
@@ -3041,6 +3044,26 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
+@torch.no_grad()
+def _merge_trainable_tokens(module: "TrainableTokensWrapper", weight: torch.Tensor) -> torch.Tensor:
+    """Merge the active adapters of a `TrainableTokensWrapper` into `weight`, out of place."""
+    token_adapter = module.token_adapter
+    if token_adapter.disable_adapters or token_adapter.merged:
+        return weight
+    merged = weight
+    for adapter in token_adapter.active_adapters:
+        if adapter not in token_adapter.trainable_tokens_delta:
+            continue
+        delta = token_adapter.trainable_tokens_delta[adapter]
+        if delta.is_cpu and merged.device.type != "cpu":
+            delta = delta.to(merged.device)
+        if isinstance(delta, DTensor):
+            delta = delta.full_tensor()
+        index = torch.tensor(token_adapter.token_indices[adapter], device=merged.device)
+        merged = merged.index_copy(0, index, delta.to(merged.device, merged.dtype))
+    return merged
+
+
 def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield `(name, tensor)` for every parameter and persistent buffer the vLLM server receives, by transformers name.
 
@@ -3069,7 +3092,9 @@ def _iter_vllm_named_params(model: torch.nn.Module) -> Iterator[tuple[str, torch
         # and the other adapters' copies (e.g., a "ref" adapter)
         if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
             continue
-        name = name.replace("modules_to_save.default.", "")
+        if "token_adapter.trainable_tokens_delta." in name:
+            continue
+        name = name.replace("modules_to_save.default.", "").replace("token_adapter.", "")
         yield name, param
 
 
@@ -3140,6 +3165,12 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`modules_to_save={peft_config.modules_to_save}` cannot ride in a LoRA adapter: those modules are "
             f"fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. Sync "
             f"merged weights instead."
+        )
+    if peft_config.trainable_token_indices:
+        raise ValueError(
+            f"`trainable_token_indices={peft_config.trainable_token_indices}` cannot ride in a LoRA adapter: those "
+            "token rows are trained outside the low-rank delta, so vLLM would keep serving the base checkpoint's "
+            "embeddings. Sync merged weights instead."
         )
     if peft_config.use_dora:
         raise ValueError(
@@ -3923,7 +3954,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
             # vLLM holds tied word embeddings as one tensor, so a LoRA adapter can't target them, since its delta applies
             # to only one of the two
             embeddings = [model.get_input_embeddings(), model.get_output_embeddings()]
-            if embeddings[0].weight is embeddings[1].weight and any(isinstance(m, LoraLayer) for m in embeddings):
+            if any(isinstance(m, LoraLayer) for m in embeddings) and embeddings[0].weight is embeddings[1].weight:
                 raise ValueError(
                     "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
                     "adapter can't target either of them. Remove them from `target_modules`."
@@ -4354,6 +4385,7 @@ class AsyncGRPOTrainer(_BaseTrainer):
         device = self.accelerator.device
         model = self.accelerator.unwrap_model(self.model)
         lora_layers = {}
+        token_wrappers = {}
         if is_peft_model(model):
             # The weight each LoRA layer adapts, which vLLM receives with the adapters merged in
             lora_layers = {
@@ -4361,8 +4393,14 @@ class AsyncGRPOTrainer(_BaseTrainer):
                 for module in model.modules()
                 if isinstance(module, LoraLayer)
             }
+            token_wrappers = {
+                module.original_module.weight: module
+                for module in model.modules()
+                if isinstance(module, TrainableTokensWrapper) and not module.token_adapter.tied_adapter
+            }
         base_model = model.get_base_model() if is_peft_model(model) else model
         for name, param in _iter_vllm_named_params(model):
+            orig_param = param
             if param in lora_layers:
                 # A model sharded at load time has DTensor base weights next to plain LoRA weights, so the delta
                 # is treated as replicated. No-op without DTensors.
@@ -4372,6 +4410,8 @@ class AsyncGRPOTrainer(_BaseTrainer):
             if param.is_cpu:
                 param = param.to(device)
             full = param.full_tensor() if isinstance(param, DTensor) else param.detach()
+            if orig_param in token_wrappers:
+                full = _merge_trainable_tokens(token_wrappers[orig_param], full)
             # vLLM takes the checkpoint names and layout, which transformers converts on load (#9027)
             yield from revert_weight_conversion(base_model, {name: full}).items()
 

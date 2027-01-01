@@ -57,7 +57,7 @@ if is_peft_available():
     from peft import LoraConfig
     from peft.tuners.lora import LoraLayer, ParamWrapper
     from peft.tuners.tuners_utils import BaseTunerLayer
-    from peft.utils import ModulesToSaveWrapper
+    from peft.utils import ModulesToSaveWrapper, TrainableTokensWrapper
 
 if is_vllm_available():
     from vllm import LLM, RequestOutput, SamplingParams
@@ -179,6 +179,26 @@ def _merge_lora(module: "LoraLayer", weight: torch.Tensor) -> torch.Tensor:
     return merged.to(weight.dtype)
 
 
+@torch.no_grad()
+def _merge_trainable_tokens(module: "TrainableTokensWrapper", weight: torch.Tensor) -> torch.Tensor:
+    """Merge the active adapters of a `TrainableTokensWrapper` into `weight`, out of place."""
+    token_adapter = module.token_adapter
+    if token_adapter.disable_adapters or token_adapter.merged:
+        return weight
+    merged = weight
+    for adapter in token_adapter.active_adapters:
+        if adapter not in token_adapter.trainable_tokens_delta:
+            continue
+        delta = token_adapter.trainable_tokens_delta[adapter]
+        if delta.is_cpu and merged.device.type != "cpu":
+            delta = delta.to(merged.device)
+        if isinstance(delta, DTensor):
+            delta = delta.full_tensor()
+        index = torch.tensor(token_adapter.token_indices[adapter], device=merged.device)
+        merged = merged.index_copy(0, index, delta.to(merged.device, merged.dtype))
+    return merged
+
+
 if TYPE_CHECKING:
     from accelerate import Accelerator
     from peft import PeftModel
@@ -254,6 +274,12 @@ def validate_lora_for_vllm_sync(model: "PeftModel") -> "LoraConfig":
             f"`modules_to_save={peft_config.modules_to_save}` cannot ride in a LoRA adapter: those modules are "
             f"fully trained, not a low-rank delta, so vLLM would keep serving the base checkpoint's copy. Sync "
             f"merged weights instead."
+        )
+    if peft_config.trainable_token_indices:
+        raise ValueError(
+            f"`trainable_token_indices={peft_config.trainable_token_indices}` cannot ride in a LoRA adapter: those "
+            "token rows are trained outside the low-rank delta, so vLLM would keep serving the base checkpoint's "
+            "embeddings. Sync merged weights instead."
         )
     if peft_config.use_dora:
         raise ValueError(
@@ -640,7 +666,11 @@ class VLLMGeneration:
             base_model = model.get_base_model()
             embeddings = [base_model.get_input_embeddings(), base_model.get_output_embeddings()]
             originals = [m.original_module if isinstance(m, ModulesToSaveWrapper) else m for m in embeddings]
-            if originals[0].weight is originals[1].weight and embeddings[0].weight is not embeddings[1].weight:
+            if (
+                any(isinstance(m, ModulesToSaveWrapper) for m in embeddings)
+                and originals[0].weight is originals[1].weight
+                and embeddings[0].weight is not embeddings[1].weight
+            ):
                 names = {module: name.rsplit(".", 1)[-1] for name, module in base_model.named_modules()}
                 copies = " and ".join(f"`{names[m]}`" for m in embeddings if isinstance(m, ModulesToSaveWrapper))
                 raise ValueError(
@@ -649,7 +679,7 @@ class VLLMGeneration:
                     f"(PEFT >= 0.18) to train a single copy, or remove {copies} from `modules_to_save`."
                 )
             # Nor can a LoRA adapter target them, since its delta applies to only one of the two
-            if embeddings[0].weight is embeddings[1].weight and any(isinstance(m, LoraLayer) for m in embeddings):
+            if any(isinstance(m, LoraLayer) for m in embeddings) and embeddings[0].weight is embeddings[1].weight:
                 raise ValueError(
                     "The model ties its input embeddings and output layer, which vLLM holds as one tensor, so a LoRA "
                     "adapter can't target either of them. Remove them from `target_modules`."
@@ -823,8 +853,9 @@ class VLLMGeneration:
 
                     yield full_name, param.data
 
-    def _iter_fsdp2_params(self, module: nn.Module, lora_layers: dict):
+    def _iter_fsdp2_params(self, module: nn.Module, lora_layers: dict, token_wrappers: dict | None = None):
         """FSDP2-specific parameter iteration."""
+        token_wrappers = token_wrappers or {}
         # For FSDP2, module.named_parameters() covers all parameters and yields tied weights once, as vLLM requires
         for name, param in module.named_parameters():
             # When using PEFT, we need to recover the original parameter name
@@ -832,26 +863,31 @@ class VLLMGeneration:
             # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
             if is_peft_model(module) and module.prefix in name:
                 continue
+            if "token_adapter.trainable_tokens_delta." in name:
+                continue
             # When module to save, remove its prefix and discard the original module
             # and the other adapters' copies (e.g., a "ref" adapter)
             if "original_module" in name or ("modules_to_save." in name and "modules_to_save.default." not in name):
                 continue
-            name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+            name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default.", "token_adapter."])
 
+            orig_param = param
             if param in lora_layers:
                 param = _merge_lora(lora_layers[param], param)
             if param.is_cpu:
                 param = param.to(self.accelerator.device)
             param = param.full_tensor()
+            if orig_param in token_wrappers:
+                param = _merge_trainable_tokens(token_wrappers[orig_param], param)
 
             yield name, param
 
-    def _iter_fsdp_params(self, model: nn.Module, lora_layers: dict):
+    def _iter_fsdp_params(self, model: nn.Module, lora_layers: dict, token_wrappers: dict | None = None):
         """Dispatch FSDP parameter iteration to the version-appropriate method."""
         if self._dist.fsdp_version == 1:
             yield from self._iter_fsdp1_params(model)
         elif self._dist.fsdp_version == 2:
-            yield from self._iter_fsdp2_params(model, lora_layers)
+            yield from self._iter_fsdp2_params(model, lora_layers, token_wrappers)
 
     def _iter_named_params(self):
         """Iterate over the model parameters, materialized one at a time under the name and layout vLLM expects.
@@ -880,9 +916,14 @@ class VLLMGeneration:
                 for module in model.modules()
                 if isinstance(module, LoraLayer)
             }
+            token_wrappers = {
+                module.original_module.weight: module
+                for module in model.modules()
+                if isinstance(module, TrainableTokensWrapper) and not module.token_adapter.tied_adapter
+            }
             if self._dist.is_fsdp:  # note if using FSDP, gather_params is a no-op
                 # For PEFT with FSDP we need to use the memory efficient post-order traversal
-                yield from self._iter_fsdp_params(model, lora_layers)
+                yield from self._iter_fsdp_params(model, lora_layers, token_wrappers)
             else:
                 for name, param in model.named_parameters():
                     # When using PEFT, we need to recover the original parameter name
@@ -890,18 +931,24 @@ class VLLMGeneration:
                     # Skip PEFT layers: they don't exist in vLLM, and they are merged into the weights they adapt.
                     if model.prefix in name:
                         continue
+                    if "token_adapter.trainable_tokens_delta." in name:
+                        continue
                     # When module to save, remove its prefix and discard the original module
                     # and the other adapters' copies (e.g., a "ref" adapter)
                     if "original_module" in name or (
                         "modules_to_save." in name and "modules_to_save.default." not in name
                     ):
                         continue
-                    name = self._fix_param_name_to_vllm(name, extra_prefixes=["modules_to_save.default."])
+                    name = self._fix_param_name_to_vllm(
+                        name, extra_prefixes=["modules_to_save.default.", "token_adapter."]
+                    )
 
                     # Under DeepSpeed ZeRO Stage 3, the weight and the adapters merged into it are gathered together
                     gather_params = [param]
                     if param in lora_layers:
                         gather_params += [p for p in lora_layers[param].parameters() if p is not param]
+                    if param in token_wrappers:
+                        gather_params += [p for p in token_wrappers[param].parameters() if p is not param]
                     with self._dist.gather_params(gather_params):
                         weight = param.data
                         # vLLM holds the model unquantized, so bitsandbytes 4-bit weights are sent dequantized
@@ -912,6 +959,8 @@ class VLLMGeneration:
                             weight = weight.full_tensor()
                         if param in lora_layers:
                             weight = _merge_lora(lora_layers[param], weight)
+                        if param in token_wrappers:
+                            weight = _merge_trainable_tokens(token_wrappers[param], weight)
                         yield name, weight
         else:
             # For non-PEFT models, simply gather (if needed) and read each parameter individually.

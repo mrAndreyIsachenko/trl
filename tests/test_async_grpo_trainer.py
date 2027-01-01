@@ -6860,6 +6860,7 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
             ({"target_modules": ["q_proj", "embed_tokens"]}, "head or the embeddings"),
             ({"target_modules": r".*_head$"}, "head or the embeddings"),
             ({"target_modules": r".*embed.*"}, "head or the embeddings"),
+            ({"trainable_token_indices": [0, 1]}, "trainable_token_indices"),
         ],
     )
     def test_unservable_adapter_rejected(self, lora_kwargs, match):
@@ -6871,6 +6872,14 @@ class TestValidateLoraForVLLMSync(TrlTestCase):
         # the adapted modules rather than the string itself.
         config = self._validate(target_modules=".*(q_proj|v_proj)$")
         assert config.target_modules == ".*(q_proj|v_proj)$"
+
+    def test_iter_vllm_named_params_trainable_token_indices(self):
+        from peft import LoraConfig
+
+        model = self._peft_model(LoraConfig(target_modules=["q_proj"], trainable_token_indices=[0, 1]))
+        names = {name for name, _ in _iter_vllm_named_params(model)}
+        assert "model.embed_tokens.weight" in names
+        assert not any("token_adapter" in name for name in names)
 
 
 class TestRoundLoraRank(TrlTestCase):

@@ -95,6 +95,55 @@ class TestVLLMGenerationDTensor(TrlTestCase):
             torch.distributed.destroy_process_group()
 
     @require_peft
+    @pytest.mark.parametrize("sharded", [False, True])
+    def test_sync_weights_trainable_token_indices(self, sharded):
+        model_id = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        base_keys = {name for name, _ in model.named_parameters()}
+        base_embed = model.model.embed_tokens.weight.detach().clone()
+
+        if sharded:
+            torch.distributed.init_process_group("gloo", store=torch.distributed.HashStore(), rank=0, world_size=1)
+
+        try:
+            model = get_peft_model(
+                model,
+                LoraConfig(target_modules=["q_proj"], trainable_token_indices=[3, 7], init_lora_weights=False),
+            )
+            if sharded:
+                mesh = DeviceMesh("cpu", [0])
+                embedding = model.base_model.model.model.embed_tokens.original_module
+                embedding.weight = torch.nn.Parameter(distribute_tensor(embedding.weight.detach(), mesh, [Shard(0)]))
+            delta = dict(model.named_parameters())[
+                "base_model.model.model.embed_tokens.token_adapter.trainable_tokens_delta.default"
+            ]
+            delta.data = torch.full_like(delta.data, 2.5)
+
+            received = {}
+            with (
+                patch(
+                    "trl.generation.vllm_generation.is_vllm_available",
+                    side_effect=lambda min_version=None: min_version is None,
+                ),
+                patch("trl.generation.vllm_generation.VLLMClient") as client,
+            ):
+                client.return_value.update_named_params.side_effect = lambda metadata, params: received.update(params)
+                client.return_value.get_server_info.return_value = {"lora_config": None}
+                generation = VLLMGeneration(model, Accelerator(), tokenizer, mode="server")
+                generation.sync_weights()
+
+            assert base_keys <= received.keys()
+            assert not any("token_adapter" in key for key in received)
+            assert not isinstance(received["model.embed_tokens.weight"], DTensor)
+            expected_embed = base_embed.clone()
+            expected_embed[[3, 7]] = 2.5
+            torch.testing.assert_close(received["model.embed_tokens.weight"], expected_embed)
+        finally:
+            if sharded:
+                torch.distributed.destroy_process_group()
+
+    @require_peft
     @pytest.mark.skipif(
         Version(transformers.__version__) < Version("5.23.0"), reason="Inkling 2 requires transformers>=5.23.0"
     )
